@@ -22,6 +22,7 @@ import {
   RotateCcw,
   Flag,
   Minus,
+  KeyRound,
 } from "lucide-react";
 
 const API_BASE = "http://localhost:8000/api";
@@ -94,6 +95,10 @@ export default function App() {
   const [scanJob, setScanJob] = useState(null);
   const [scanCandidates, setScanCandidates] = useState([]);
   const [isScanning, setIsScanning] = useState(false);
+  const [geminiApiKey, setGeminiApiKey] = useState(
+    () => localStorage.getItem("gemini_api_key") || ""
+  );
+  const [showApiKeyBox, setShowApiKeyBox] = useState(false);
 
   // FR-C & FR-D 食譜管線狀態
   const [maxPrepTime, setMaxPrepTime] = useState(20);
@@ -257,6 +262,9 @@ export default function App() {
     try {
       const formData = new FormData();
       formData.append("file", file);
+      if (geminiApiKey.trim()) {
+        formData.append("gemini_api_key", geminiApiKey.trim());
+      }
 
       const uploadRes = await fetch(`${API_BASE}/scan`, {
         method: "POST",
@@ -282,9 +290,13 @@ export default function App() {
                 confirmed: !it.needs_review,
               }))
             );
-            showToast(
-              `辨識完成（耗時 ${(data.elapsed_ms / 1000).toFixed(2)} 秒），請確認低信心項目`
-            );
+            if (data.error_message) {
+              showToast(data.error_message, "error");
+            } else {
+              showToast(
+                `辨識完成（耗時 ${(data.elapsed_ms / 1000).toFixed(2)} 秒），請確認辨識結果`
+              );
+            }
           }
         } catch {
           clearInterval(poll);
@@ -303,45 +315,172 @@ export default function App() {
     if (file) startPhotoUpload(file);
   };
 
-  // 產生一張示範用的冰箱圖片 Blob 並實際上傳到 FastAPI /api/scan
+  // 產生一張擬真冰箱內部插圖（純圖像＋光影反光與結霜效果，不含假文字標籤）
   const handleLoadDemoPhoto = () => {
     const canvas = document.createElement("canvas");
     canvas.width = 640;
-    canvas.height = 420;
+    canvas.height = 460;
     const ctx = canvas.getContext("2d");
 
-    ctx.fillStyle = "#e2f1ec";
-    ctx.fillRect(0, 0, 640, 420);
+    // 冰箱內壁冷白光漸層
+    const bg = ctx.createLinearGradient(0, 0, 0, 460);
+    bg.addColorStop(0, "#eef6f9");
+    bg.addColorStop(0.5, "#f8fafc");
+    bg.addColorStop(1, "#e2e8f0");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 640, 460);
+
+    // 冰箱外框陰影
+    ctx.strokeStyle = "#94a3b8";
+    ctx.lineWidth = 14;
+    ctx.strokeRect(7, 7, 626, 446);
+
+    // 頂部 LED 燈條
     ctx.fillStyle = "#ffffff";
-    ctx.fillRect(24, 24, 592, 372);
-    ctx.strokeStyle = "#cbd5e1";
-    ctx.lineWidth = 4;
-    ctx.strokeRect(24, 24, 592, 372);
+    ctx.shadowColor = "#bae6fd";
+    ctx.shadowBlur = 18;
+    ctx.fillRect(180, 18, 280, 10);
+    ctx.shadowBlur = 0;
 
-    // 層板線
+    // 玻璃層板（含厚度與反光）
+    const drawShelf = (y) => {
+      ctx.fillStyle = "rgba(186, 230, 253, 0.45)";
+      ctx.fillRect(20, y, 600, 12);
+      ctx.fillStyle = "#cbd5e1";
+      ctx.fillRect(20, y + 10, 600, 4);
+    };
+    drawShelf(168);
+    drawShelf(318);
+
+    // === 第一層左：半顆高麗菜（多層葉片＋葉脈）===
+    ctx.save();
+    ctx.translate(150, 118);
+    // 外層深綠葉
+    ctx.fillStyle = "#4ade80";
     ctx.beginPath();
-    ctx.moveTo(24, 150);
-    ctx.lineTo(616, 150);
-    ctx.moveTo(24, 275);
-    ctx.lineTo(616, 275);
-    ctx.stroke();
-
-    // 模擬食材區塊
+    ctx.ellipse(0, 0, 62, 46, -0.1, 0, Math.PI * 2);
+    ctx.fill();
+    // 中層淡綠葉
     ctx.fillStyle = "#86efac";
-    ctx.fillRect(60, 50, 140, 80);
-    ctx.fillStyle = "#166534";
-    ctx.font = "bold 20px sans-serif";
-    ctx.fillText("高麗菜 (清晰)", 68, 98);
+    ctx.beginPath();
+    ctx.ellipse(4, 2, 48, 35, 0.1, 0, Math.PI * 2);
+    ctx.fill();
+    // 內層淺黃綠切面
+    ctx.fillStyle = "#dcfce7";
+    ctx.beginPath();
+    ctx.ellipse(6, 4, 34, 24, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // 葉脈紋理
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(6, 26);
+    ctx.quadraticCurveTo(2, 4, -18, -14);
+    ctx.moveTo(6, 26);
+    ctx.quadraticCurveTo(10, 4, 26, -10);
+    ctx.moveTo(6, 26);
+    ctx.lineTo(6, -16);
+    ctx.stroke();
+    ctx.restore();
 
-    ctx.fillStyle = "#fdba74";
-    ctx.fillRect(250, 175, 160, 80);
-    ctx.fillStyle = "#9a3412";
-    ctx.fillText("鮭魚 (保鮮膜反光)", 256, 222);
+    // 第一層右：番茄與鮮奶瓶（增加真實冰箱豐富度）
+    ctx.fillStyle = "#ffffff";
+    ctx.strokeStyle = "#cbd5e1";
+    ctx.lineWidth = 2;
+    ctx.fillRect(465, 55, 68, 110);
+    ctx.strokeRect(465, 55, 68, 110);
+    ctx.fillStyle = "#38bdf8";
+    ctx.fillRect(465, 88, 68, 42);
+    ctx.fillStyle = "#0284c7";
+    ctx.fillRect(482, 42, 34, 13);
 
-    ctx.fillStyle = "#e0f2fe";
-    ctx.fillRect(430, 295, 150, 80);
-    ctx.fillStyle = "#075985";
-    ctx.fillText("板豆腐 (盒蓋結霜)", 435, 342);
+    // === 第二層中：保鮮膜包裹的鮭魚片（含橘粉紋理＋保鮮膜高光反光）===
+    ctx.save();
+    ctx.translate(310, 268);
+    // 白色保麗龍托盤
+    ctx.fillStyle = "#f1f5f9";
+    ctx.strokeStyle = "#cbd5e1";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(-105, -36, 210, 74, 14);
+    ctx.fill();
+    ctx.stroke();
+    // 鮭魚本體
+    ctx.fillStyle = "#fb923c";
+    ctx.beginPath();
+    ctx.moveTo(-78, 12);
+    ctx.quadraticCurveTo(-55, -24, 65, -20);
+    ctx.quadraticCurveTo(85, -4, 72, 22);
+    ctx.quadraticCurveTo(0, 26, -78, 12);
+    ctx.fill();
+    // 白色油脂條紋
+    ctx.strokeStyle = "rgba(255,255,255,0.75)";
+    ctx.lineWidth = 3;
+    for (let x = -50; x <= 55; x += 18) {
+      ctx.beginPath();
+      ctx.moveTo(x, -16);
+      ctx.quadraticCurveTo(x + 8, 2, x - 4, 20);
+      ctx.stroke();
+    }
+    // 保鮮膜反光斜帶（模擬邊界案例）
+    const glare = ctx.createLinearGradient(-100, -40, 100, 40);
+    glare.addColorStop(0, "rgba(255,255,255,0.05)");
+    glare.addColorStop(0.45, "rgba(255,255,255,0.65)");
+    glare.addColorStop(0.55, "rgba(255,255,255,0.15)");
+    glare.addColorStop(1, "rgba(255,255,255,0.05)");
+    ctx.fillStyle = glare;
+    ctx.beginPath();
+    ctx.roundRect(-105, -36, 210, 74, 14);
+    ctx.fill();
+    ctx.restore();
+
+    // === 第三層右：結霜保鮮盒裝板豆腐（半透明盒＋水珠結霜質感）===
+    ctx.save();
+    ctx.translate(455, 385);
+    // 豆腐塊
+    ctx.fillStyle = "#fefce8";
+    ctx.strokeStyle = "#e2e8f0";
+    ctx.lineWidth = 2;
+    ctx.fillRect(-52, -26, 104, 64);
+    ctx.strokeRect(-52, -26, 104, 64);
+    // 切塊線
+    ctx.beginPath();
+    ctx.moveTo(0, -26);
+    ctx.lineTo(0, 38);
+    ctx.moveTo(-52, 6);
+    ctx.lineTo(52, 6);
+    ctx.stroke();
+    // 半透明結霜盒蓋
+    ctx.fillStyle = "rgba(224, 242, 254, 0.58)";
+    ctx.strokeStyle = "#93c5fd";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.roundRect(-72, -38, 144, 86, 12);
+    ctx.fill();
+    ctx.stroke();
+    // 水珠與結霜點
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    const drops = [
+      [-48, -20, 4], [-22, -8, 3], [15, -22, 5], [40, -5, 3.5],
+      [-35, 18, 4.5], [8, 14, 3], [46, 22, 4], [-10, 28, 3.5],
+    ];
+    drops.forEach(([dx, dy, r]) => {
+      ctx.beginPath();
+      ctx.arc(dx, dy, r, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    ctx.restore();
+
+    // 第三層左：雞蛋盒裝飾
+    for (let i = 0; i < 4; i++) {
+      ctx.fillStyle = "#fde68a";
+      ctx.strokeStyle = "#d97706";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.ellipse(90 + i * 38, 400, 15, 21, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
 
     canvas.toBlob((blob) => {
       if (blob) {
@@ -752,15 +891,65 @@ export default function App() {
           {activeTab === "scan" && (
             <>
               <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm space-y-3">
-                <div>
-                  <h2 className="font-bold text-sm flex items-center gap-1.5">
-                    <Camera className="w-4 h-4 text-emerald-600" />
-                    多模態影像盤點 (非同步任務佇列)
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    照片會真實上傳至後端 <code className="bg-slate-100 px-1 rounded">uploads/</code>，低信心與反光／結霜品項會標示「待確認」。
-                  </p>
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h2 className="font-bold text-sm flex items-center gap-1.5">
+                      <Camera className="w-4 h-4 text-emerald-600" />
+                      多模態影像盤點 (非同步任務佇列)
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      {geminiApiKey.trim()
+                        ? "已啟用真實 Gemini Vision API，上傳任意食材照片皆可即時辨識。"
+                        : "目前為離線展示模式；點右側鑰匙貼上 Gemini API Key 即可啟用真實 AI 辨識。"}
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => setShowApiKeyBox(!showApiKeyBox)}
+                    className={`shrink-0 flex items-center gap-1 text-[11px] px-2.5 py-1.5 rounded-lg border font-medium ${
+                      geminiApiKey.trim()
+                        ? "bg-emerald-50 border-emerald-300 text-emerald-700"
+                        : "bg-slate-50 border-slate-200 text-slate-600"
+                    }`}
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    {geminiApiKey.trim() ? "真實 AI 已啟用" : "設定 AI Key"}
+                  </button>
                 </div>
+
+                {showApiKeyBox && (
+                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2 text-xs">
+                    <p className="font-semibold text-slate-700">
+                      貼上免費 Gemini API Key（僅存於本機瀏覽器）
+                    </p>
+                    <div className="flex gap-2">
+                      <input
+                        type="password"
+                        value={geminiApiKey}
+                        onChange={(e) => {
+                          setGeminiApiKey(e.target.value);
+                          localStorage.setItem("gemini_api_key", e.target.value);
+                        }}
+                        placeholder="AIzaSy..."
+                        className="flex-1 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs"
+                      />
+                      {geminiApiKey && (
+                        <button
+                          onClick={() => {
+                            setGeminiApiKey("");
+                            localStorage.removeItem("gemini_api_key");
+                            showToast("已清除 API Key，切回展示模式");
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-rose-50 text-rose-600 border border-rose-200"
+                        >
+                          清除
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      申請後貼上即可直接拍真實冰箱、食材或上傳範例照片進行真實多模態辨識。
+                    </p>
+                  </div>
+                )}
 
                 <input
                   ref={fileInputRef}

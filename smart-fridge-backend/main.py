@@ -1,16 +1,21 @@
 """
 智慧冰箱剩食管家與低碳食譜 Agent - Python FastAPI 後端服務
 架構：Client-Server N-Tier 基底 + Pipes and Filters 核心管線 + 非同步影像盤點任務佇列
+支援：真實 Gemini 多模態影像辨識 (無 API Key 時自動降級為展示模式)
 """
 
+import base64
 import json
+import os
+import re
 import time
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import List, Optional
 
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, UploadFile
+import httpx
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -26,11 +31,10 @@ from reference_data import (
 
 app = FastAPI(
     title="智慧冰箱剩食管家 API",
-    description="太子集團專題後端：支援影像盤點非同步任務、SQLite 庫存 CRUD、Pipes & Filters 低碳食譜與過敏原防護。",
-    version="1.0.0",
+    description="太子集團專題後端：支援真實 Gemini 多模態影像盤點、SQLite 庫存 CRUD、Pipes & Filters 低碳食譜與過敏原防護。",
+    version="1.1.0",
 )
 
-# 允許本機 React (Vite 預設 5173) 跨來源呼叫 API
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -110,56 +114,137 @@ def compute_item_status(expiry_str: str, alert_days: int = 3) -> str:
     return "正常"
 
 
-def process_scan_job(job_id: str, filename: str) -> None:
-    """FR-A: 非同步背景影像辨識任務（模擬多模態辨識＋低信心邊界案例標示）"""
-    start = time.time()
-    time.sleep(1.5)  # 模擬 Vision API 處理耗時 (遠低於 NFR-3 的 10 秒門檻)
+def recognize_with_gemini(image_bytes: bytes, mime_type: str, api_key: str) -> List[dict]:
+    """呼叫真實 Gemini 多模態 API 辨識冰箱／食材照片 (FR-A2, FR-A3)"""
+    b64_img = base64.b64encode(image_bytes).decode("utf-8")
+    prompt = """你是「智慧冰箱剩食管家」的多模態影像辨識引擎。請辨識這張照片中所有可見的食材或食物。
+請嚴格只回傳 JSON 陣列（不要加 markdown 標記或其他文字），每個物件包含以下欄位：
+- name: 繁體中文食材名稱（例如：高麗菜、鮭魚、雞蛋、鮮奶、板豆腐）
+- category: 必須從 ["肉類","葉菜類","乳製品","豆製品","蛋類","海鮮","水果","根莖類","醬料","其他"] 擇一
+- quantity: 估計數量（數字，例如 1 或 0.5）
+- unit: 單位（例如：顆、片、盒、瓶、把、份）
+- confidence: 辨識信心值（0.0 到 1.0 之間的浮點數）
+- edge_case: 若有反光、結霜、保鮮膜遮擋、模糊、重疊等情況請簡短說明（例如："保鮮膜反光，請確認"），若非常清晰則填空字串 ""
 
-    detected_items = [
-        {
-            "name": "高麗菜",
-            "category": "葉菜類",
-            "quantity": 0.5,
-            "unit": "顆",
-            "confidence": 0.94,
-            "needs_review": False,
-            "edge_case": "",
-            "predicted_expiry": predict_expiry_date("高麗菜", "葉菜類"),
+若照片中沒有任何食物，請回傳空陣列 []。"""
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"text": prompt},
+                    {"inline_data": {"mime_type": mime_type or "image/jpeg", "data": b64_img}},
+                ]
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.2,
+            "responseMimeType": "application/json",
         },
-        {
-            "name": "鮭魚",
-            "category": "海鮮",
-            "quantity": 1,
-            "unit": "片",
-            "confidence": 0.68,
-            "needs_review": True,
-            "edge_case": "保鮮膜反光／局部遮擋（低信心，請人工確認）",
-            "predicted_expiry": predict_expiry_date("鮭魚", "海鮮"),
-        },
-        {
-            "name": "板豆腐",
-            "category": "豆製品",
-            "quantity": 1,
-            "unit": "盒",
-            "confidence": 0.72,
-            "needs_review": True,
-            "edge_case": "盒蓋結霜（低信心，建議確認品名與數量）",
-            "predicted_expiry": predict_expiry_date("板豆腐", "豆製品"),
-        },
-    ]
+    }
+
+    with httpx.Client(timeout=25.0) as client:
+        resp = client.post(url, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+
+    text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    # 清除可能殘留的 markdown code fence
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.MULTILINE).strip()
+    raw_items = json.loads(text)
+
+    results = []
+    for item in raw_items:
+        name = str(item.get("name", "未知食材")).strip()
+        category = str(item.get("category", "其他")).strip()
+        if category not in SHELF_LIFE_DAYS:
+            category = "其他"
+        conf = float(item.get("confidence", 0.85))
+        edge_case = str(item.get("edge_case", "")).strip()
+        needs_review = conf < 0.80 or bool(edge_case)
+        results.append(
+            {
+                "name": name,
+                "category": category,
+                "quantity": float(item.get("quantity", 1)),
+                "unit": str(item.get("unit", "份")),
+                "confidence": round(conf, 2),
+                "needs_review": needs_review,
+                "edge_case": edge_case or ("信心值偏低，請人工確認" if conf < 0.80 else ""),
+                "predicted_expiry": predict_expiry_date(name, category),
+            }
+        )
+    return results
+
+
+def process_scan_job(
+    job_id: str,
+    save_path: Path,
+    mime_type: str,
+    api_key: Optional[str] = None,
+) -> None:
+    """FR-A: 非同步背景影像辨識任務（有 API Key 時呼叫真實 Gemini Vision；否則使用展示結果）"""
+    start = time.time()
+    effective_key = (api_key or os.getenv("GEMINI_API_KEY") or "").strip()
+    error_message = ""
+    detected_items = []
+
+    if effective_key:
+        try:
+            image_bytes = save_path.read_bytes()
+            detected_items = recognize_with_gemini(image_bytes, mime_type, effective_key)
+        except Exception as exc:
+            error_message = f"Gemini Vision 辨識失敗（已切換回展示資料）：{exc}"
+
+    if not detected_items and not effective_key:
+        time.sleep(1.2)
+        detected_items = [
+            {
+                "name": "高麗菜",
+                "category": "葉菜類",
+                "quantity": 0.5,
+                "unit": "顆",
+                "confidence": 0.94,
+                "needs_review": False,
+                "edge_case": "",
+                "predicted_expiry": predict_expiry_date("高麗菜", "葉菜類"),
+            },
+            {
+                "name": "鮭魚",
+                "category": "海鮮",
+                "quantity": 1,
+                "unit": "片",
+                "confidence": 0.68,
+                "needs_review": True,
+                "edge_case": "保鮮膜反光／局部遮擋（低信心，請人工確認）",
+                "predicted_expiry": predict_expiry_date("鮭魚", "海鮮"),
+            },
+            {
+                "name": "板豆腐",
+                "category": "豆製品",
+                "quantity": 1,
+                "unit": "盒",
+                "confidence": 0.72,
+                "needs_review": True,
+                "edge_case": "盒蓋結霜（低信心，建議確認品名與數量）",
+                "predicted_expiry": predict_expiry_date("板豆腐", "豆製品"),
+            },
+        ]
 
     elapsed_ms = int((time.time() - start) * 1000)
     conn = get_connection()
     conn.execute(
         """
         UPDATE scan_jobs
-        SET status = 'completed', completed_at = ?, elapsed_ms = ?, result_json = ?
+        SET status = 'completed', completed_at = ?, elapsed_ms = ?, result_json = ?, error_message = ?
         WHERE job_id = ?
         """,
         (
             datetime.now().isoformat(timespec="seconds"),
             elapsed_ms,
             json.dumps(detected_items, ensure_ascii=False),
+            error_message,
             job_id,
         ),
     )
@@ -171,7 +256,11 @@ def process_scan_job(job_id: str, filename: str) -> None:
 
 @app.get("/api/health")
 def health_check():
-    return {"status": "ok", "service": "Smart Fridge Agent FastAPI"}
+    return {
+        "status": "ok",
+        "service": "Smart Fridge Agent FastAPI",
+        "gemini_env_configured": bool(os.getenv("GEMINI_API_KEY")),
+    }
 
 
 # --- FR-A: 多模態影像盤點 (非同步佇列) ---
@@ -180,6 +269,7 @@ def health_check():
 async def upload_fridge_photo(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
+    gemini_api_key: Optional[str] = Form(default=None),
 ):
     job_id = str(uuid.uuid4())[:8]
     safe_name = f"{job_id}_{file.filename}"
@@ -196,8 +286,15 @@ async def upload_fridge_photo(
     conn.commit()
     conn.close()
 
-    background_tasks.add_task(process_scan_job, job_id, safe_name)
-    return {"job_id": job_id, "status": "processing", "saved_file": safe_name}
+    mode = "real_gemini_vision" if (gemini_api_key or os.getenv("GEMINI_API_KEY")) else "demo_mock"
+    background_tasks.add_task(
+        process_scan_job,
+        job_id,
+        save_path,
+        file.content_type or "image/jpeg",
+        gemini_api_key,
+    )
+    return {"job_id": job_id, "status": "processing", "saved_file": safe_name, "mode": mode}
 
 
 @app.get("/api/scan/{job_id}")
@@ -212,6 +309,7 @@ def get_scan_result(job_id: str):
         "status": row["status"],
         "image_filename": row["image_filename"],
         "elapsed_ms": row["elapsed_ms"],
+        "error_message": row["error_message"],
         "items": json.loads(row["result_json"] or "[]"),
     }
 
@@ -347,7 +445,6 @@ def generate_safe_recipe(req: RecipeGenerateRequest):
         if compute_item_status(r["expiry_date"], alert_days) in ("即期", "過期")
     ]
 
-    # 聯集所有家庭成員過敏原
     family_allergens = []
     for m in member_rows:
         for a in json.loads(m["allergens_json"] or "[]"):
