@@ -114,6 +114,21 @@ def compute_item_status(expiry_str: str, alert_days: int = 3) -> str:
     return "正常"
 
 
+def sanitize_error_message(exc: Exception, api_key: str = "") -> str:
+    """過濾錯誤訊息中可能外洩的 API Key 與敏感網址參數"""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}（請確認 API Key 是否正確或是否超過免費額度）"
+    if isinstance(exc, httpx.TimeoutException):
+        return "連線至 Gemini API 逾時，請稍後再試"
+
+    msg = str(exc)
+    if api_key:
+        msg = msg.replace(api_key, "[REDACTED]")
+    msg = re.sub(r"([?&]key=)[^&\s'\"]+", r"\1[REDACTED]", msg)
+    msg = re.sub(r"AIza[0-9A-Za-z\-_]+", "[REDACTED]", msg)
+    return msg
+
+
 def recognize_with_gemini(image_bytes: bytes, mime_type: str, api_key: str) -> List[dict]:
     """呼叫真實 Gemini 多模態 API 辨識冰箱／食材照片 (FR-A2, FR-A3)"""
     b64_img = base64.b64encode(image_bytes).decode("utf-8")
@@ -128,7 +143,9 @@ def recognize_with_gemini(image_bytes: bytes, mime_type: str, api_key: str) -> L
 
 若照片中沒有任何食物，請回傳空陣列 []。"""
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+    # 改用 Header 傳遞 API Key，不將金鑰拼入 URL
+    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    headers = {"x-goog-api-key": api_key}
     payload = {
         "contents": [
             {
@@ -145,12 +162,11 @@ def recognize_with_gemini(image_bytes: bytes, mime_type: str, api_key: str) -> L
     }
 
     with httpx.Client(timeout=25.0) as client:
-        resp = client.post(url, json=payload)
+        resp = client.post(url, json=payload, headers=headers)
         resp.raise_for_status()
         data = resp.json()
 
     text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-    # 清除可能殘留的 markdown code fence
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.MULTILINE).strip()
     raw_items = json.loads(text)
 
@@ -184,7 +200,7 @@ def process_scan_job(
     mime_type: str,
     api_key: Optional[str] = None,
 ) -> None:
-    """FR-A: 非同步背景影像辨識任務（有 API Key 時呼叫真實 Gemini Vision；否則使用展示結果）"""
+    """FR-A: 非同步背景影像辨識任務（有 API Key 時呼叫真實 Gemini Vision；失敗時安全降級）"""
     start = time.time()
     effective_key = (api_key or os.getenv("GEMINI_API_KEY") or "").strip()
     error_message = ""
@@ -195,9 +211,10 @@ def process_scan_job(
             image_bytes = save_path.read_bytes()
             detected_items = recognize_with_gemini(image_bytes, mime_type, effective_key)
         except Exception as exc:
-            error_message = f"Gemini Vision 辨識失敗（已切換回展示資料）：{exc}"
+            safe_err = sanitize_error_message(exc, effective_key)
+            error_message = f"Gemini Vision 辨識失敗（已切換回展示資料）：{safe_err}"
 
-    if not detected_items and not effective_key:
+    if not detected_items and (not effective_key or error_message):
         time.sleep(1.2)
         detected_items = [
             {
@@ -250,7 +267,6 @@ def process_scan_job(
     )
     conn.commit()
     conn.close()
-
 
 # ================= API 路由 =================
 
