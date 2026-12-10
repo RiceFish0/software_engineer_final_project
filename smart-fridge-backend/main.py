@@ -500,10 +500,10 @@ def generate_safe_recipe(req: RecipeGenerateRequest,
         if result["success"]:
             recipe = result["recipe"]
             carbon = result["carbon"]
-            conn.execute(
+            cursor = conn.execute(
                 """
-                INSERT INTO recipe_logs (family_id, title, ingredients_json, steps_json, prep_time_min, tools_json, carbon_kg, saved_co2_kg, audit_log_json, created_at)
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO recipe_logs (family_id, title, ingredients_json, steps_json, prep_time_min, tools_json, carbon_kg, saved_co2_kg, audit_log_json, created_at, completion_status)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
                 """,
                 (
                     recipe["title"],
@@ -517,21 +517,67 @@ def generate_safe_recipe(req: RecipeGenerateRequest,
                     datetime.now().isoformat(timespec="seconds"),
                 ),
             )
-            conn.execute(
-                "UPDATE families SET carbon_saved_kg = ROUND(carbon_saved_kg + ?, 2) WHERE id = 1",
-                (carbon["saved_co2_kg"],),
-            )
             conn.commit()
+            result["recipe_id"] = cursor.lastrowid
+            result["completion_status"] = "pending"
 
     finally:
         conn.close()
     return result
 
 
+@app.post("/api/recipes/{recipe_id}/complete")
+def complete_recipe(recipe_id: int):
+    """使用者確認料理完成後才計入減碳；同一食譜只計入一次。"""
+    conn = get_connection()
+    try:
+        with conn:
+            # 寫入交易序列化，避免同時點擊或重送造成重複計算。
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM recipe_logs WHERE id = ? AND family_id = 1", (recipe_id,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="找不到該筆食譜")
+            if row["completion_status"] == "legacy":
+                raise HTTPException(status_code=409, detail="舊版食譜已計入減碳量，不能重複計算")
+
+            credited = row["completion_status"] == "pending"
+            completed_at = row["completed_at"]
+            if credited:
+                completed_at = datetime.now().isoformat(timespec="seconds")
+                conn.execute(
+                    "UPDATE recipe_logs SET completion_status='completed', completed_at=? WHERE id=? AND family_id=1",
+                    (completed_at, recipe_id),
+                )
+                conn.execute(
+                    "UPDATE families SET carbon_saved_kg = ROUND(carbon_saved_kg + ?, 2) WHERE id = 1",
+                    (row["saved_co2_kg"],),
+                )
+            family = conn.execute("SELECT carbon_saved_kg, carbon_goal_kg FROM families WHERE id=1").fetchone()
+            saved, goal = family["carbon_saved_kg"], family["carbon_goal_kg"]
+            return {
+                "recipe_id": recipe_id,
+                "completion_status": "completed",
+                "completed_at": completed_at,
+                "credited": credited,
+                "credited_co2_kg": row["saved_co2_kg"] if credited else 0.0,
+                "carbon_saved_kg": saved,
+                "progress_percent": round(saved / goal * 100, 2) if goal else 0.0,
+            }
+    finally:
+        conn.close()
+
+
 @app.get("/api/recipes/history")
 def get_recipe_history():
     conn = get_connection()
-    rows = conn.execute("SELECT * FROM recipe_logs WHERE family_id = 1 ORDER BY id DESC LIMIT 10").fetchall()
+    # 所有待確認食譜皆保留可操作，另外顯示近期已計入的紀錄。
+    rows = conn.execute("""SELECT * FROM recipe_logs WHERE family_id=1 AND
+                        (completion_status='pending' OR id IN (
+                            SELECT id FROM recipe_logs WHERE family_id=1 AND completion_status!='pending'
+                            ORDER BY id DESC LIMIT 10
+                        )) ORDER BY id DESC""").fetchall()
     conn.close()
     return [
         {
@@ -543,6 +589,8 @@ def get_recipe_history():
             "tools": json.loads(r["tools_json"]),
             "carbon_kg": r["carbon_kg"],
             "saved_co2_kg": r["saved_co2_kg"],
+            "completion_status": r["completion_status"],
+            "completed_at": r["completed_at"],
             "created_at": r["created_at"],
         }
         for r in rows

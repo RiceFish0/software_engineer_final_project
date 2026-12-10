@@ -109,6 +109,8 @@ export default function App() {
   const [simulateHallucination, setSimulateHallucination] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
   const [pipelineResult, setPipelineResult] = useState(null);
+  const [completingRecipeId, setCompletingRecipeId] = useState(null);
+  const [deferredRecipeId, setDeferredRecipeId] = useState(null);
 
   // FR-E 新增成員狀態
   const [showAddMember, setShowAddMember] = useState(false);
@@ -582,9 +584,9 @@ export default function App() {
         return;
       }
       setPipelineResult(data);
-      await refreshAll(); // 同步更新減碳量與歷史食譜
+      await refreshAll(); // 同步待確認食譜；生成時不增加減碳量
       if (data.success) {
-        showToast("已通過本地過敏原防護並計算碳足跡！");
+        showToast("食譜已生成，料理完成後才能計入減碳量！");
       } else {
         showToast(data.message || "重試達上限，系統已攔截不符合條件的食譜", "error");
       }
@@ -592,6 +594,36 @@ export default function App() {
       showToast("呼叫食譜 Agent 失敗，請確認後端已啟動", "error");
     } finally {
       setIsGenerating(false);
+    }
+  };
+
+  const handleCompleteRecipe = async (recipeId) => {
+    if (!recipeId || completingRecipeId !== null) return;
+    setCompletingRecipeId(recipeId);
+    try {
+      const res = await fetch(`${API_BASE}/recipes/${recipeId}/complete`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(typeof data.detail === "string" ? data.detail : "料理完成確認失敗", "error");
+        return;
+      }
+
+      setPipelineResult((prev) => prev?.recipe_id === recipeId
+        ? { ...prev, completion_status: data.completion_status }
+        : prev);
+      setRecipeHistory((prev) => prev.map((rec) => rec.id === recipeId
+        ? { ...rec, completion_status: data.completion_status, completed_at: data.completed_at }
+        : rec));
+      setStats((prev) => ({ ...prev, carbon_saved_kg: data.carbon_saved_kg,
+        progress_percent: data.progress_percent }));
+      await refreshAll();
+      showToast(data.credited
+        ? `料理完成！已計入 ${data.credited_co2_kg} kg CO₂e 減碳量`
+        : "這份食譜已確認完成，不會重複計算");
+    } catch {
+      showToast("確認失敗，請檢查後端連線後再試一次", "error");
+    } finally {
+      setCompletingRecipeId(null);
     }
   };
 
@@ -653,6 +685,11 @@ export default function App() {
   const allFamilyAllergens = Array.from(
     new Set(members.flatMap((m) => m.allergens || []))
   );
+
+  const pendingRecipes = recipeHistory.filter((rec) => rec.completion_status === "pending");
+  const currentRecipeStatus = recipeHistory.find((rec) => rec.id === pipelineResult?.recipe_id)?.completion_status
+    || pipelineResult?.completion_status;
+  const recentCreditedRecipes = recipeHistory.filter((rec) => rec.completion_status !== "pending").slice(0, 3);
 
   return (
     <div className="min-h-screen bg-slate-100 flex justify-center font-sans text-slate-800">
@@ -755,14 +792,22 @@ export default function App() {
                   <div
                     className="bg-emerald-300 h-full rounded-full transition-all"
                     style={{
-                      width: `${Math.min(100, Math.max(4, stats.progress_percent))}%`,
+                      width: `${Math.min(100, Math.max(0, stats.progress_percent))}%`,
                     }}
                   />
                 </div>
                 <p className="text-[11px] text-emerald-100 mt-1.5">
-                  已達成 {stats.progress_percent}% · 每次自煮即期食譜皆會自動累計減碳量
+                  已達成 {stats.progress_percent}% · 確認料理完成後才累計估算減碳量
                 </p>
               </div>
+
+              {pendingRecipes.length > 0 && (
+                <button onClick={() => setActiveTab("recipe")}
+                  className="w-full bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-800 flex items-center justify-between">
+                  <span className="flex items-center gap-2"><Clock className="w-4 h-4" /> 有 {pendingRecipes.length} 份食譜尚待確認料理完成</span>
+                  <span className="font-bold">前往確認</span>
+                </button>
+              )}
 
               {/* 即期提醒橫幅 (FR-B3) */}
               {expiringCount > 0 && (
@@ -1343,7 +1388,7 @@ export default function App() {
                     </div>
                     <div>
                       <p className="text-[10px] text-emerald-700 font-medium">
-                        本次減碳
+                        {currentRecipeStatus === "completed" ? "已計入減碳" : "預估減碳"}
                       </p>
                       <p className="text-sm font-bold text-emerald-700">
                         -{pipelineResult.carbon.saved_co2_kg} kg
@@ -1379,6 +1424,37 @@ export default function App() {
                     </ol>
                   </div>
 
+                  {/* 料理完成確認：僅使用者確認後才把預估減碳量計入專案 */}
+                  {currentRecipeStatus === "pending" && (
+                    <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 space-y-2">
+                      <p className="text-sm font-bold text-amber-900">
+                        {deferredRecipeId === pipelineResult.recipe_id ? "尚未完成料理" : "你已經完成這份料理了嗎？"}
+                      </p>
+                      <p className="text-xs text-amber-800">
+                        完成後才會將預估 {pipelineResult.carbon.saved_co2_kg} kg CO₂e 加入專案減碳目標追蹤。尚未料理不會增加數字。
+                      </p>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button onClick={() => handleCompleteRecipe(pipelineResult.recipe_id)}
+                          disabled={completingRecipeId !== null}
+                          className="rounded-lg bg-emerald-600 text-white font-semibold text-xs py-2.5 disabled:opacity-50">
+                          {completingRecipeId === pipelineResult.recipe_id ? "確認中..." : "是，已完成料理"}
+                        </button>
+                        <button onClick={() => {
+                          setDeferredRecipeId(pipelineResult.recipe_id);
+                          showToast("已保留待確認食譜，完成料理後再回來確認");
+                        }} disabled={completingRecipeId !== null}
+                          className="rounded-lg bg-white border border-amber-300 text-amber-800 font-medium text-xs py-2.5 disabled:opacity-50">
+                          尚未完成，稍後確認
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {currentRecipeStatus === "completed" && (
+                    <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl p-3 text-xs font-semibold flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4" /> 已確認料理完成・減碳量已計入
+                    </div>
+                  )}
+
                   <button onClick={() => setActiveTab("shopping")}
                     className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-emerald-50 text-emerald-700 text-xs font-semibold">
                     <ShoppingCart className="w-4 h-4" />查看食譜缺料與購物清單
@@ -1392,21 +1468,47 @@ export default function App() {
                 </div>
               )}
 
+              {/* 保留所有尚未完成的食譜，重新整理頁面後仍可確認 */}
+              {pendingRecipes.some((rec) => rec.id !== pipelineResult?.recipe_id) && (
+                <div className="bg-white rounded-2xl p-4 border border-amber-200 space-y-3">
+                  <h3 className="font-bold text-sm text-amber-800">待確認料理紀錄</h3>
+                  {pendingRecipes.filter((rec) => rec.id !== pipelineResult?.recipe_id).map((rec) => (
+                    <div key={rec.id} className="border-b last:border-0 border-slate-100 pb-3 last:pb-0 space-y-2">
+                      <p className="text-sm font-semibold text-slate-800">{rec.title}</p>
+                      <p className="text-[11px] text-slate-500">{rec.created_at.replace("T", " ")} · 預估減碳 {rec.saved_co2_kg} kg（尚未計入）</p>
+                      <details className="text-xs text-slate-600">
+                        <summary className="cursor-pointer font-medium">查看食譜與料理步驟</summary>
+                        <p className="mt-2">食材：{rec.ingredients.join("、")}</p>
+                        <ol className="list-decimal list-inside mt-1 space-y-1">
+                          {rec.steps.map((step, i) => <li key={i}>{step}</li>)}
+                        </ol>
+                      </details>
+                      <button onClick={() => handleCompleteRecipe(rec.id)}
+                        disabled={completingRecipeId !== null}
+                        className="w-full bg-emerald-600 rounded-lg text-white text-xs font-semibold py-2 disabled:opacity-50">
+                        {completingRecipeId === rec.id ? "確認中..." : "確認料理完成"}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {/* 歷史食譜紀錄 */}
-              {recipeHistory.length > 0 && (
+              {recentCreditedRecipes.length > 0 && (
                 <div className="bg-white rounded-2xl p-4 border border-slate-200 space-y-2">
                   <h3 className="font-bold text-xs text-slate-600">
-                    最近生成紀錄 (SQLite 存檔)
+                    最近已計入減碳的紀錄
                   </h3>
-                  {recipeHistory.slice(0, 3).map((rec) => (
-                    <div
-                      key={rec.id}
-                      className="flex justify-between items-center text-xs py-1.5 border-b last:border-0 border-slate-100"
-                    >
-                      <span className="font-medium text-slate-700">
-                        {rec.title}
-                      </span>
-                      <span className="text-emerald-700 font-semibold">
+                  {recentCreditedRecipes.map((rec) => (
+                    <div key={rec.id}
+                      className="flex justify-between items-center gap-2 text-xs py-1.5 border-b last:border-0 border-slate-100">
+                      <div>
+                        <p className="font-medium text-slate-700">{rec.title}</p>
+                        <p className="text-[10px] text-slate-500">
+                          {rec.completion_status === "legacy" ? "舊版已計入（未經料理確認）" : "已確認完成"}
+                        </p>
+                      </div>
+                      <span className="text-emerald-700 font-semibold shrink-0">
                         減碳 {rec.saved_co2_kg} kg
                       </span>
                     </div>

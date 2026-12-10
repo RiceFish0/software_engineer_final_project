@@ -88,7 +88,9 @@ class GeminiRecipeTests(unittest.TestCase):
         self.assertNotIn("零庫存測試食材", prompt)
         self.assertNotIn(KEY, prompt + result.text)
         self.assertEqual(self.summary()[0], before[0]+1)
-        self.assertAlmostEqual(self.summary()[1], before[1] + result.json()["carbon"]["saved_co2_kg"], places=2)
+        self.assertEqual(self.summary()[1], before[1])
+        self.assertEqual(result.json()["completion_status"], "pending")
+        self.assertGreater(result.json()["recipe_id"], 0)
         # 與現有智慧購物清單維持相容。
         added = self.client.post("/api/shopping/suggest/recipe", json={"ingredients": result.json()["recipe"]["ingredients"]})
         self.assertEqual(added.status_code, 200)

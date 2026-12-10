@@ -64,6 +64,11 @@ export const api = {
     return res.json();
   },
 
+  async completeRecipe(recipeId) {
+    const res = await fetch(`${API_BASE}/recipes/${recipeId}/complete`, { method: "POST" });
+    return res.json();
+  },
+
   // FR-E 家庭成員與異常通報
   async getMembers() {
     const res = await fetch(`${API_BASE}/family/members`);
