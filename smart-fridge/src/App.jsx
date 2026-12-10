@@ -59,6 +59,7 @@ const TOOL_OPTIONS = ["平底鍋", "微波爐", "電鍋"];
 export default function App() {
   const [activeTab, setActiveTab] = useState("inventory");
   const [backendOnline, setBackendOnline] = useState(null);
+  const [geminiEnvConfigured, setGeminiEnvConfigured] = useState(false);
   const [toast, setToast] = useState(null);
 
   // 後端資料狀態 (來自 SQLite)
@@ -105,7 +106,7 @@ export default function App() {
   // FR-C & FR-D 食譜管線狀態
   const [maxPrepTime, setMaxPrepTime] = useState(20);
   const [allowedTools, setAllowedTools] = useState(["平底鍋", "微波爐", "電鍋"]);
-  const [simulateHallucination, setSimulateHallucination] = useState(true);
+  const [simulateHallucination, setSimulateHallucination] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
   const [pipelineResult, setPipelineResult] = useState(null);
 
@@ -127,6 +128,8 @@ export default function App() {
       const healthRes = await fetch(`${API_BASE}/health`);
       if (!healthRes.ok) throw new Error("Backend offline");
       setBackendOnline(true);
+      const health = await healthRes.json();
+      setGeminiEnvConfigured(Boolean(health.gemini_env_configured));
 
       const [invRes, statsRes, memRes, anoRes, histRes, refRes] =
         await Promise.all([
@@ -556,12 +559,17 @@ export default function App() {
       showToast("請至少選擇一項烹調工具", "error");
       return;
     }
+    if (!geminiApiKey.trim() && !geminiEnvConfigured) {
+      showToast("請先設定 Gemini API Key", "error");
+      return;
+    }
     setIsGenerating(true);
     setPipelineResult(null);
     try {
       const res = await fetch(`${API_BASE}/recipes/generate`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json",
+          ...(geminiApiKey.trim() ? { "X-Gemini-API-Key": geminiApiKey.trim() } : {}) },
         body: JSON.stringify({
           max_prep_time: maxPrepTime,
           allowed_tools: allowedTools,
@@ -569,12 +577,16 @@ export default function App() {
         }),
       });
       const data = await res.json();
+      if (!res.ok) {
+        showToast(typeof data.detail === "string" ? data.detail : "Gemini 食譜生成失敗", "error");
+        return;
+      }
       setPipelineResult(data);
       await refreshAll(); // 同步更新減碳量與歷史食譜
       if (data.success) {
         showToast("已通過本地過敏原防護並計算碳足跡！");
       } else {
-        showToast("重試達上限，系統已攔截不安全食譜", "error");
+        showToast(data.message || "重試達上限，系統已攔截不符合條件的食譜", "error");
       }
     } catch {
       showToast("呼叫食譜 Agent 失敗，請確認後端已啟動", "error");
@@ -942,7 +954,7 @@ export default function App() {
                           onClick={() => {
                             setGeminiApiKey("");
                             localStorage.removeItem("gemini_api_key");
-                            showToast("已清除 API Key，切回展示模式");
+                            showToast("已清除 API Key");
                           }}
                           className="px-2.5 py-1.5 rounded-lg bg-rose-50 text-rose-600 border border-rose-200"
                         >
@@ -1151,6 +1163,30 @@ export default function App() {
                   </span>
                 </div>
 
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs space-y-2">
+                  <label className="font-semibold text-slate-700 flex items-center gap-1.5">
+                    <KeyRound className="w-4 h-4 text-emerald-600" /> Gemini API Key（與拍照盤點共用）
+                  </label>
+                  <div className="flex gap-2">
+                    <input aria-label="Gemini API Key" type="password" autoComplete="off"
+                      value={geminiApiKey} placeholder={geminiEnvConfigured ? "已設定後端金鑰，可留空" : "請輸入 Gemini API Key"}
+                      onChange={e => {
+                        setGeminiApiKey(e.target.value);
+                        localStorage.setItem("gemini_api_key", e.target.value);
+                      }}
+                      className="flex-1 min-w-0 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5" />
+                    {geminiApiKey && <button type="button" onClick={() => {
+                      setGeminiApiKey("");
+                      localStorage.removeItem("gemini_api_key");
+                    }} className="px-2.5 rounded-lg text-rose-600 border border-rose-200 bg-rose-50">清除</button>}
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    {geminiApiKey.trim() || geminiEnvConfigured
+                      ? "使用真正 Gemini AI 生成，仍須通過本地過敏原檢查。"
+                      : "請設定 API Key，才能生成食譜。沒有金鑰時不使用固定模板。"}
+                  </p>
+                </div>
+
                 {/* 備菜時間 (FR-C2) */}
                 <div>
                   <div className="flex justify-between text-xs mb-1">
@@ -1214,10 +1250,10 @@ export default function App() {
                   />
                   <div className="text-xs">
                     <p className="font-semibold text-amber-900">
-                      🧪 展示模式：模擬第 1 次 AI 幻覺含過敏原初稿
+                      🧪 展示模式：模擬 AI 初稿含過敏原
                     </p>
                     <p className="text-[11px] text-amber-700">
-                      第 1 次會產出含「醬油(含小麥)」食譜，展示 Filter 2 本地確定性引擎如何攔截並強制重試。
+                      第 1 次 Gemini 生成的初稿會刻意加入已知家庭過敏原（如有），展示本地 Filter 2 攔截與重試。
                     </p>
                   </div>
                 </label>
@@ -1235,7 +1271,7 @@ export default function App() {
                   ) : (
                     <>
                       <Sparkles className="w-4 h-4" />
-                      啟動 Pipes & Filters 生成低碳食譜
+                      使用 Gemini AI 生成低碳食譜
                     </>
                   )}
                 </button>

@@ -5,7 +5,8 @@ Filter 2: 本地端確定性過敏原安全防護 (衍生成分展開 + 硬性�
 Filter 3: 碳足跡估算與減碳指標計算
 """
 
-from typing import Dict, List, Tuple
+from typing import Callable, Dict, List, Tuple
+from gemini_recipe import DraftRejected
 from reference_data import (
     ALLERGEN_DERIVATIVES,
     CARBON_FOOTPRINT_PER_SERVING,
@@ -207,6 +208,7 @@ def run_recipe_pipeline(
     allowed_tools: List[str] = None,
     simulate_hallucination: bool = False,
     max_retries: int = 3,
+    draft_generator: Callable | None = None,
 ) -> Dict:
     """
     執行完整 Pipes & Filters 管線，並回傳稽核日誌 (Audit Log)。
@@ -217,15 +219,21 @@ def run_recipe_pipeline(
 
     for attempt in range(1, max_retries + 1):
         # Filter 1: 生成初稿
-        draft = RecipeGeneratorFilter.generate_draft(
-            expiring_items=expiring_items,
-            all_items=all_items,
-            max_prep_time=max_prep_time,
-            allowed_tools=allowed_tools,
-            excluded_ingredients=excluded_ingredients,
-            force_hallucination=simulate_hallucination,
-            attempt=attempt,
-        )
+        generator = draft_generator or RecipeGeneratorFilter.generate_draft
+        try:
+            draft = generator(
+                expiring_items=expiring_items,
+                all_items=all_items,
+                max_prep_time=max_prep_time,
+                allowed_tools=allowed_tools,
+                excluded_ingredients=excluded_ingredients,
+                force_hallucination=simulate_hallucination,
+                attempt=attempt,
+            )
+        except DraftRejected as exc:
+            audit_log.append({"stage": "Filter 1 (食譜生成)", "attempt": attempt,
+                              "status": "rejected", "detail": str(exc)})
+            continue
         audit_log.append(
             {
                 "stage": "Filter 1 (食譜生成)",
@@ -236,8 +244,12 @@ def run_recipe_pipeline(
         )
 
         # Filter 2: 本地端確定性過敏原硬性檢核
+        # 真實 AI 可能漏列成分，額外檢查名稱與料理步驟中的已知過敏原。
+        checked = draft["ingredients"]
+        if draft_generator is not None:
+            checked = checked + [draft["title"]] + draft["steps"]
         passed, violations, expanded_map = AllergenGuardFilter.check_recipe(
-            draft["ingredients"], family_allergens
+            checked, family_allergens
         )
         if not passed:
             reasons = "; ".join(v["reason"] for v in violations)
@@ -290,6 +302,6 @@ def run_recipe_pipeline(
         "recipe": None,
         "carbon": None,
         "audit_log": audit_log,
-        "message": f"已重試 {max_retries} 次仍無法排除所有過敏原風險，系統已強制阻擋顯示，請手動調整庫存或食材條件。",
+        "message": f"已重試 {max_retries} 次仍無法取得符合料理條件及過敏原防護的食譜，系統已阻擋顯示，請調整條件後重試。",
         "disclaimer": "仍請自行確認食品標示（FR-D5 安全提醒）。",
     }
