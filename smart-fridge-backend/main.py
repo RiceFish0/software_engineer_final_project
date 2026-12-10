@@ -423,17 +423,7 @@ def update_inventory_item(item_id: int, payload: InventoryUpdate):
     return dict(updated)
 
 
-@app.delete("/api/inventory/{item_id}")
-def delete_inventory_item(item_id: int):
-    conn = get_connection()
-    cur = conn.execute("DELETE FROM inventory WHERE id = ?", (item_id,))
-    conn.commit()
-    conn.close()
-    if cur.rowcount == 0:
-        raise HTTPException(status_code=404, detail="找不到該筆食材")
-    return {"deleted_id": item_id}
-
-
+# Register the static route before /{item_id}; otherwise "reset" is parsed as an item ID.
 @app.delete("/api/inventory/reset")
 def reset_inventory(confirm: bool = Query(False, description="FR-B5: 須二次確認")):
     if not confirm:
@@ -443,6 +433,17 @@ def reset_inventory(confirm: bool = Query(False, description="FR-B5: 須二次�
     conn.commit()
     conn.close()
     return {"message": "已一鍵清空冰箱庫存"}
+
+
+@app.delete("/api/inventory/{item_id}")
+def delete_inventory_item(item_id: int):
+    conn = get_connection()
+    cur = conn.execute("DELETE FROM inventory WHERE id = ?", (item_id,))
+    conn.commit()
+    conn.close()
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="找不到該筆食材")
+    return {"deleted_id": item_id}
 
 
 # --- FR-C & FR-D: 低碳食譜生成與過敏原檢核管線 ---
