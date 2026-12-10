@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
+import ShoppingList from "./ShoppingList";
 import {
   Refrigerator,
   Camera,
@@ -23,6 +24,7 @@ import {
   Flag,
   Minus,
   KeyRound,
+  ShoppingCart,
 } from "lucide-react";
 
 const API_BASE = "http://localhost:8000/api";
@@ -1341,6 +1343,11 @@ export default function App() {
                     </ol>
                   </div>
 
+                  <button onClick={() => setActiveTab("shopping")}
+                    className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-emerald-50 text-emerald-700 text-xs font-semibold">
+                    <ShoppingCart className="w-4 h-4" />查看食譜缺料與購物清單
+                  </button>
+
                   {/* FR-D5 安全提醒 */}
                   <div className="bg-amber-50 border border-amber-200 rounded-xl p-2.5 text-[11px] text-amber-900 flex items-center gap-1.5">
                     <ShieldAlert className="w-4 h-4 shrink-0 text-amber-600" />
@@ -1371,6 +1378,12 @@ export default function App() {
                 </div>
               )}
             </>
+          )}
+
+          {activeTab === "shopping" && (
+            <ShoppingList apiBase={API_BASE} inventory={inventory} categories={CATEGORIES}
+              recipe={pipelineResult?.success ? pipelineResult.recipe : null}
+              refreshAll={refreshAll} showToast={showToast} />
           )}
 
           {/* TAB 4: 家庭與設定 (FR-E & NFR-7) */}
@@ -1551,11 +1564,12 @@ export default function App() {
         </main>
 
         {/* ================= 底部導覽列 ================= */}
-        <nav className="fixed bottom-0 w-full max-w-md bg-white border-t border-slate-200 grid grid-cols-4 py-2 px-1 z-30">
+        <nav className="fixed bottom-0 w-full max-w-md bg-white border-t border-slate-200 grid grid-cols-5 py-2 px-1 z-30">
           {[
             { id: "inventory", label: "庫存", icon: Refrigerator },
             { id: "scan", label: "拍照盤點", icon: Camera },
             { id: "recipe", label: "低碳食譜", icon: ChefHat },
+            { id: "shopping", label: "購物清單", icon: ShoppingCart },
             { id: "family", label: "家庭設定", icon: Users },
           ].map((tab) => {
             const Icon = tab.icon;

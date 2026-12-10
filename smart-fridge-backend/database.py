@@ -79,6 +79,35 @@ def init_db() -> None:
             FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS shopping_rules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            family_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            category TEXT NOT NULL,
+            unit TEXT NOT NULL,
+            minimum REAL NOT NULL CHECK(minimum > 0),
+            UNIQUE(family_id,name,unit),
+            FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS shopping_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            family_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            category TEXT NOT NULL,
+            quantity REAL NOT NULL CHECK(quantity > 0),
+            unit TEXT NOT NULL,
+            source TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            purchased_at TEXT,
+            purchased_quantity REAL,
+            inventory_id INTEGER,
+            FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS shopping_pending_unique
+            ON shopping_items(family_id,name,unit) WHERE purchased_at IS NULL;
+
         CREATE TABLE IF NOT EXISTS recipe_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             family_id INTEGER NOT NULL DEFAULT 1,
