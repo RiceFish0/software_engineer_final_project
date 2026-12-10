@@ -218,14 +218,17 @@ export default function App() {
 
   const handleResetInventory = async () => {
     try {
-      await fetch(`${API_BASE}/inventory/reset?confirm=true`, {
+      const response = await fetch(`${API_BASE}/inventory/reset?confirm=true`, {
         method: "DELETE",
       });
-      setShowResetModal(false);
+      if (!response.ok) {
+        throw new Error(`重置庫存失敗 (HTTP ${response.status})`);
+      }
       await refreshAll();
+      setShowResetModal(false);
       showToast("已清空全部庫存");
-    } catch {
-      showToast("重置失敗", "error");
+    } catch (error) {
+      showToast(error.message || "重置失敗，請確認後端已啟動", "error");
     }
   };
 
