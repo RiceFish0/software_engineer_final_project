@@ -12,15 +12,18 @@ import time
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from functools import partial
 from typing import List, Optional
 
 import httpx
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from database import get_connection, init_db
+from shopping import router as shopping_router
 from pipeline import run_recipe_pipeline
+from gemini_recipe import GeminiRecipeError, generate_gemini_recipe
 from reference_data import (
     ALLERGEN_DERIVATIVES,
     CARBON_FOOTPRINT_PER_SERVING,
@@ -42,6 +45,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(shopping_router)
 
 UPLOAD_DIR = Path(__file__).parent / "uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
@@ -88,8 +93,8 @@ class AnomalyCreate(BaseModel):
 
 
 class RecipeGenerateRequest(BaseModel):
-    max_prep_time: int = 20
-    allowed_tools: List[str] = Field(default_factory=lambda: ["平底鍋", "微波爐", "電鍋"])
+    max_prep_time: int = Field(default=20, ge=1, le=180)
+    allowed_tools: List[str] = Field(default_factory=lambda: ["平底鍋", "微波爐", "電鍋"], min_length=1, max_length=10)
     simulate_hallucination: bool = False
 
 
@@ -449,68 +454,130 @@ def delete_inventory_item(item_id: int):
 # --- FR-C & FR-D: 低碳食譜生成與過敏原檢核管線 ---
 
 @app.post("/api/recipes/generate")
-def generate_safe_recipe(req: RecipeGenerateRequest):
+def generate_safe_recipe(req: RecipeGenerateRequest,
+                         gemini_api_key: Optional[str] = Header(default=None, alias="X-Gemini-API-Key")):
+    key = (gemini_api_key or "").strip() or (os.getenv("GEMINI_API_KEY") or "").strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="請先設定 Gemini API Key，食譜生成不使用離線模板")
     conn = get_connection()
-    inv_rows = conn.execute("SELECT name, expiry_date FROM inventory WHERE family_id = 1").fetchall()
-    member_rows = conn.execute("SELECT allergens_json FROM family_members WHERE family_id = 1").fetchall()
-    fam = conn.execute("SELECT alert_days, carbon_saved_kg FROM families WHERE id = 1").fetchone()
+    try:
+        inv_rows = conn.execute("SELECT name, expiry_date FROM inventory WHERE family_id = 1 AND quantity > 0").fetchall()
+        member_rows = conn.execute("SELECT allergens_json FROM family_members WHERE family_id = 1").fetchall()
+        fam = conn.execute("SELECT alert_days FROM families WHERE id = 1").fetchone()
+    finally:
+        conn.close()
 
     alert_days = fam["alert_days"] if fam else 3
-    all_items = [r["name"] for r in inv_rows]
-    expiring_items = [
-        r["name"] for r in inv_rows
-        if compute_item_status(r["expiry_date"], alert_days) in ("即期", "過期")
-    ]
-
-    family_allergens = []
-    for m in member_rows:
-        for a in json.loads(m["allergens_json"] or "[]"):
-            if a not in family_allergens:
-                family_allergens.append(a)
-
-    result = run_recipe_pipeline(
-        expiring_items=expiring_items,
-        all_items=all_items,
-        family_allergens=family_allergens,
-        max_prep_time=req.max_prep_time,
-        allowed_tools=req.allowed_tools,
-        simulate_hallucination=req.simulate_hallucination,
-    )
-
-    if result["success"]:
-        recipe = result["recipe"]
-        carbon = result["carbon"]
-        conn.execute(
-            """
-            INSERT INTO recipe_logs (family_id, title, ingredients_json, steps_json, prep_time_min, tools_json, carbon_kg, saved_co2_kg, audit_log_json, created_at)
-            VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                recipe["title"],
-                json.dumps(recipe["ingredients"], ensure_ascii=False),
-                json.dumps(recipe["steps"], ensure_ascii=False),
-                recipe["prep_time_min"],
-                json.dumps(recipe["tools"], ensure_ascii=False),
-                carbon["recipe_carbon_kg"],
-                carbon["saved_co2_kg"],
-                json.dumps(result["audit_log"], ensure_ascii=False),
-                datetime.now().isoformat(timespec="seconds"),
-            ),
+    # 不把過期或無效日期的食材提供給 AI 作為可用庫存。
+    valid_rows = []
+    for row in inv_rows:
+        try:
+            if date.fromisoformat(row["expiry_date"]) >= date.today():
+                valid_rows.append(row)
+        except (ValueError, TypeError):
+            continue
+    all_items = [r["name"] for r in valid_rows]
+    expiring_items = [r["name"] for r in valid_rows
+                      if compute_item_status(r["expiry_date"], alert_days) == "即期"]
+    family_allergens = list(dict.fromkeys(
+        a for m in member_rows for a in json.loads(m["allergens_json"] or "[]")
+    ))
+    try:
+        result = run_recipe_pipeline(
+            expiring_items=expiring_items,
+            all_items=all_items,
+            family_allergens=family_allergens,
+            max_prep_time=req.max_prep_time,
+            allowed_tools=req.allowed_tools,
+            simulate_hallucination=req.simulate_hallucination,
+            draft_generator=partial(generate_gemini_recipe, api_key=key, family_allergens=family_allergens),
         )
-        conn.execute(
-            "UPDATE families SET carbon_saved_kg = ROUND(carbon_saved_kg + ?, 2) WHERE id = 1",
-            (carbon["saved_co2_kg"],),
-        )
-        conn.commit()
+    except GeminiRecipeError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
 
-    conn.close()
+    conn = get_connection()
+    try:
+        if result["success"]:
+            recipe = result["recipe"]
+            carbon = result["carbon"]
+            cursor = conn.execute(
+                """
+                INSERT INTO recipe_logs (family_id, title, ingredients_json, steps_json, prep_time_min, tools_json, carbon_kg, saved_co2_kg, audit_log_json, created_at, completion_status)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+                """,
+                (
+                    recipe["title"],
+                    json.dumps(recipe["ingredients"], ensure_ascii=False),
+                    json.dumps(recipe["steps"], ensure_ascii=False),
+                    recipe["prep_time_min"],
+                    json.dumps(recipe["tools"], ensure_ascii=False),
+                    carbon["recipe_carbon_kg"],
+                    carbon["saved_co2_kg"],
+                    json.dumps(result["audit_log"], ensure_ascii=False),
+                    datetime.now().isoformat(timespec="seconds"),
+                ),
+            )
+            conn.commit()
+            result["recipe_id"] = cursor.lastrowid
+            result["completion_status"] = "pending"
+
+    finally:
+        conn.close()
     return result
+
+
+@app.post("/api/recipes/{recipe_id}/complete")
+def complete_recipe(recipe_id: int):
+    """使用者確認料理完成後才計入減碳；同一食譜只計入一次。"""
+    conn = get_connection()
+    try:
+        with conn:
+            # 寫入交易序列化，避免同時點擊或重送造成重複計算。
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM recipe_logs WHERE id = ? AND family_id = 1", (recipe_id,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="找不到該筆食譜")
+            if row["completion_status"] == "legacy":
+                raise HTTPException(status_code=409, detail="舊版食譜已計入減碳量，不能重複計算")
+
+            credited = row["completion_status"] == "pending"
+            completed_at = row["completed_at"]
+            if credited:
+                completed_at = datetime.now().isoformat(timespec="seconds")
+                conn.execute(
+                    "UPDATE recipe_logs SET completion_status='completed', completed_at=? WHERE id=? AND family_id=1",
+                    (completed_at, recipe_id),
+                )
+                conn.execute(
+                    "UPDATE families SET carbon_saved_kg = ROUND(carbon_saved_kg + ?, 2) WHERE id = 1",
+                    (row["saved_co2_kg"],),
+                )
+            family = conn.execute("SELECT carbon_saved_kg, carbon_goal_kg FROM families WHERE id=1").fetchone()
+            saved, goal = family["carbon_saved_kg"], family["carbon_goal_kg"]
+            return {
+                "recipe_id": recipe_id,
+                "completion_status": "completed",
+                "completed_at": completed_at,
+                "credited": credited,
+                "credited_co2_kg": row["saved_co2_kg"] if credited else 0.0,
+                "carbon_saved_kg": saved,
+                "progress_percent": round(saved / goal * 100, 2) if goal else 0.0,
+            }
+    finally:
+        conn.close()
 
 
 @app.get("/api/recipes/history")
 def get_recipe_history():
     conn = get_connection()
-    rows = conn.execute("SELECT * FROM recipe_logs WHERE family_id = 1 ORDER BY id DESC LIMIT 10").fetchall()
+    # 所有待確認食譜皆保留可操作，另外顯示近期已計入的紀錄。
+    rows = conn.execute("""SELECT * FROM recipe_logs WHERE family_id=1 AND
+                        (completion_status='pending' OR id IN (
+                            SELECT id FROM recipe_logs WHERE family_id=1 AND completion_status!='pending'
+                            ORDER BY id DESC LIMIT 10
+                        )) ORDER BY id DESC""").fetchall()
     conn.close()
     return [
         {
@@ -522,6 +589,8 @@ def get_recipe_history():
             "tools": json.loads(r["tools_json"]),
             "carbon_kg": r["carbon_kg"],
             "saved_co2_kg": r["saved_co2_kg"],
+            "completion_status": r["completion_status"],
+            "completed_at": r["completed_at"],
             "created_at": r["created_at"],
         }
         for r in rows

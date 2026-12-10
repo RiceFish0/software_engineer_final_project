@@ -50,16 +50,22 @@ export const api = {
   },
 
   // FR-C & FR-D 啟動 Pipes & Filters 低碳食譜管線
-  async generateRecipe({ maxPrepTime = 20, allowedTools = ["平底鍋", "微波爐", "電鍋"], simulateHallucination = false }) {
+  async generateRecipe({ maxPrepTime = 20, allowedTools = ["平底鍋", "微波爐", "電鍋"], simulateHallucination = false, geminiApiKey = typeof localStorage !== "undefined" ? localStorage.getItem("gemini_api_key") || "" : "" } = {}) {
     const res = await fetch(`${API_BASE}/recipes/generate`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json",
+        ...(geminiApiKey.trim() ? { "X-Gemini-API-Key": geminiApiKey.trim() } : {}) },
       body: JSON.stringify({
         max_prep_time: maxPrepTime,
         allowed_tools: allowedTools,
         simulate_hallucination: simulateHallucination,
       }),
     });
+    return res.json();
+  },
+
+  async completeRecipe(recipeId) {
+    const res = await fetch(`${API_BASE}/recipes/${recipeId}/complete`, { method: "POST" });
     return res.json();
   },
 
@@ -85,3 +91,4 @@ export const api = {
     return res.json();
   },
 };
+

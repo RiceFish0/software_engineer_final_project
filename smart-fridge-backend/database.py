@@ -28,7 +28,7 @@ def init_db() -> None:
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL,
             alert_days INTEGER NOT NULL DEFAULT 3,
-            carbon_saved_kg REAL NOT NULL DEFAULT 18.4,
+            carbon_saved_kg REAL NOT NULL DEFAULT 0.0,
             carbon_goal_kg REAL NOT NULL DEFAULT 1200.0
         );
 
@@ -79,6 +79,35 @@ def init_db() -> None:
             FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS shopping_rules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            family_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            category TEXT NOT NULL,
+            unit TEXT NOT NULL,
+            minimum REAL NOT NULL CHECK(minimum > 0),
+            UNIQUE(family_id,name,unit),
+            FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS shopping_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            family_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            category TEXT NOT NULL,
+            quantity REAL NOT NULL CHECK(quantity > 0),
+            unit TEXT NOT NULL,
+            source TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            purchased_at TEXT,
+            purchased_quantity REAL,
+            inventory_id INTEGER,
+            FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS shopping_pending_unique
+            ON shopping_items(family_id,name,unit) WHERE purchased_at IS NULL;
+
         CREATE TABLE IF NOT EXISTS recipe_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             family_id INTEGER NOT NULL DEFAULT 1,
@@ -91,11 +120,22 @@ def init_db() -> None:
             saved_co2_kg REAL NOT NULL,
             audit_log_json TEXT NOT NULL,
             created_at TEXT NOT NULL,
+            completion_status TEXT NOT NULL DEFAULT 'pending' CHECK (completion_status IN ('pending', 'completed', 'legacy')),
+            completed_at TEXT,
             FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE
         );
         """
     )
-    conn.commit()
+    # 舊版在生成時已計入減碳量；保留原總額並標記歷史紀錄，禁止再次計入。
+    # 實際料理確認狀態不可從舊資料推斷，故使用 legacy 而非 completed。
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(recipe_logs)")}
+        if "completion_status" not in columns:
+            conn.execute("""ALTER TABLE recipe_logs ADD COLUMN completion_status TEXT NOT NULL
+                         DEFAULT 'legacy' CHECK (completion_status IN ('pending', 'completed', 'legacy'))""")
+        if "completed_at" not in columns:
+            conn.execute("ALTER TABLE recipe_logs ADD COLUMN completed_at TEXT")
     seed_demo_data(conn)
     conn.close()
 
@@ -107,7 +147,7 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
         return
 
     cur.execute(
-        "INSERT INTO families (id, name, alert_days, carbon_saved_kg, carbon_goal_kg) VALUES (1, ?, 3, 18.4, 1200.0)",
+        "INSERT INTO families (id, name, alert_days, carbon_saved_kg, carbon_goal_kg) VALUES (1, ?, 3, 0.0, 1200.0)",
         ("太子家庭群組",),
     )
 
