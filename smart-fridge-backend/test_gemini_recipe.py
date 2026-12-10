@@ -41,7 +41,7 @@ class GeminiRecipeTests(unittest.TestCase):
         self.addCleanup(setattr, database, "DB_PATH", database.DB_PATH)
         database.DB_PATH = Path(temp.name) / "test.db"
         database.init_db()
-        env = patch.dict(os.environ, {"GEMINI_API_KEY": "", "GEMINI_RECIPE_MODEL": "gemini-2.5-flash-lite",
+        env = patch.dict(os.environ, {"GEMINI_API_KEY": "", "GEMINI_RECIPE_MODEL": "",
                                      **{key: "" for key in ("ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy")}})
         env.start()
         self.addCleanup(env.stop)
@@ -79,7 +79,7 @@ class GeminiRecipeTests(unittest.TestCase):
         self.assertEqual(result.json()["recipe"]["title"], DRAFT["title"])
         self.assertEqual(outgoing.call_count, 1)
         args, kwargs = outgoing.call_args
-        self.assertIn("gemini-2.5-flash-lite:generateContent", args[1])
+        self.assertIn("gemini-3.5-flash-lite:generateContent", args[1])
         self.assertNotIn(KEY, args[1])
         self.assertEqual(kwargs["headers"]["x-goog-api-key"], KEY)
         prompt = kwargs["json"]["contents"][0]["parts"][0]["text"]
